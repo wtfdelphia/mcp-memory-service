@@ -578,6 +578,98 @@ def migrate(db_path, dry_run):
         sys.exit(0)
 
 
+# ─── Store administration commands ────────────────────────────────────────────
+
+@cli.command("move-store")
+@click.argument("from_store")
+@click.argument("to_store")
+@click.option('--db-path', default=None, help='Path to SQLite database (auto-detected if omitted)')
+@click.option('--dry-run', is_flag=True, help='Show what would move without executing')
+def move_store_cmd(from_store, to_store, db_path, dry_run):
+    """Move all memories from one store to another.
+
+    Updates memories.store and the memory_embeddings vec0 partition key
+    in one transaction, so semantic search follows the move. Stop the
+    server (or accept a brief write lock) while this runs.
+    """
+    from ..storage.store_admin import move_store, open_store_db
+
+    db_path = _ontology_db_path(db_path)
+    if not os.path.exists(db_path):
+        click.echo(f"❌ Database not found: {db_path}", err=True)
+        sys.exit(1)
+
+    try:
+        conn = open_store_db(db_path)
+        try:
+            result = move_store(conn, from_store, to_store, dry_run=dry_run)
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 - report and exit
+        click.echo(f"❌ {e}", err=True)
+        sys.exit(1)
+
+    prefix = "[DRY RUN] " if dry_run else ""
+    click.echo(f"🔀 {prefix}Move store '{from_store}' → '{to_store}': {db_path}\n")
+    for table, count in result['moved'].items():
+        click.echo(f"   {table}: {count}")
+    click.echo(f"\n✅ {prefix}Done")
+
+
+@cli.command("store-check")
+@click.option('--db-path', default=None, help='Path to SQLite database (auto-detected if omitted)')
+@click.option('--repair', is_flag=True,
+              help='Fix drift (memories.store wins; orphaned embeddings are deleted)')
+def store_check_cmd(db_path, repair):
+    """Check memories.store against the vec0 partition key for drift."""
+    from ..storage.store_admin import (
+        check_store_consistency,
+        open_store_db,
+        repair_store_consistency,
+    )
+
+    db_path = _ontology_db_path(db_path)
+    if not os.path.exists(db_path):
+        click.echo(f"❌ Database not found: {db_path}", err=True)
+        sys.exit(1)
+
+    try:
+        conn = open_store_db(db_path)
+        try:
+            report = check_store_consistency(conn)
+            click.echo(f"📋 Store consistency: {db_path}\n")
+            if not report['vec_store_partition']:
+                click.echo("   No vec0 store partition key (pre-multi-store schema); nothing to check.")
+                return
+            click.echo(f"   Mismatched embeddings: {len(report['mismatched'])}")
+            click.echo(f"   Orphaned embeddings:   {len(report['orphaned'])}")
+            click.echo(f"   Missing embeddings:    {report['missing_embeddings']} (may be pending)")
+            if report['consistent']:
+                click.echo("\n✅ Stores are consistent")
+                return
+            if not repair:
+                click.echo("\n⚠️  Drift found (run with --repair to fix)")
+                sys.exit(1)
+            fixed = repair_store_consistency(conn)
+            click.echo(
+                f"\n🔧 Repaired {fixed['repaired_mismatched']} mismatched, "
+                f"deleted {fixed['deleted_orphaned']} orphaned"
+            )
+            after = check_store_consistency(conn)
+            if after['consistent']:
+                click.echo("✅ Stores are consistent")
+            else:
+                click.echo("⚠️  Drift remains after repair", err=True)
+                sys.exit(1)
+        finally:
+            conn.close()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - report and exit
+        click.echo(f"❌ {e}", err=True)
+        sys.exit(1)
+
+
 # ─── Lifecycle management commands (fast — no ML imports) ─────────────────────
 
 @cli.command()
