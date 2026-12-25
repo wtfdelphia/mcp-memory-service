@@ -246,11 +246,12 @@ class MCPClient extends EventEmitter {
     /**
      * Query memories using semantic search
      */
-    async queryMemories(query, limit = 10) {
+    async queryMemories(query, limit = 10, store = 'default') {
         try {
             const result = await this.callTool('memory_search', {
                 query: query,
-                limit: limit
+                limit: limit,
+                store: store
             });
 
             return this.parseToolResponse(result.content);
@@ -263,11 +264,12 @@ class MCPClient extends EventEmitter {
     /**
      * Query memories by time range
      */
-    async queryMemoriesByTime(timeQuery, limit = 10) {
+    async queryMemoriesByTime(timeQuery, limit = 10, store = 'default') {
         try {
             const result = await this.callTool('recall_memory', {
                 query: timeQuery,
-                n_results: limit
+                n_results: limit,
+                store: store
             });
 
             return this.parseToolResponse(result.content);
@@ -284,13 +286,14 @@ class MCPClient extends EventEmitter {
      * @returns {Promise<{success: boolean, content_hash?: string}>}
      */
     async storeMemory(content, opts = {}) {
-        const { tags = [], memoryType = null, metadata = {} } = opts;
+        const { tags = [], memoryType = null, metadata = {}, store = 'default' } = opts;
         try {
             // The stdio MCP handler (server/handlers/memory.py::handle_store_memory)
             // reads tags/type from the metadata dict. Pack them in accordingly while
             // preserving any custom metadata provided by the caller.
             const result = await this.callTool('store_memory', {
                 content,
+                store,
                 metadata: {
                     ...metadata,
                     tags,
