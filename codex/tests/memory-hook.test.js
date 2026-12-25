@@ -8,7 +8,7 @@ const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
-const { parseTranscript, runHook, request } = require('../memory-hook');
+const { parseTranscript, runHook, request, validateConfig } = require('../memory-hook');
 
 const decision = 'We decided to use SQLite for local storage because it keeps deployment simple and supports the required transactions.';
 const learning = 'We discovered that the timeout must cover the entire request, including a server that keeps sending partial responses.';
@@ -269,7 +269,7 @@ async function fixture(t) {
         requests.push({ url: req.url, headers: req.headers, body: JSON.parse(body || '{}') });
         res.setHeader('Content-Type', 'application/json');
         if (req.method === 'GET' && req.url.startsWith('/api/memories/')) {
-            const memory = memories.get(req.url.split('/').pop());
+            const memory = memories.get(req.url.split('/').pop().split('?')[0]);
             if (!memory) { res.statusCode = 404; res.end('{}'); return; }
             res.end(JSON.stringify(memory));
         } else if (req.url === '/api/search') {
@@ -672,4 +672,33 @@ test('CLI errors are advisory, emit no JSON fragments or secrets, and exit succe
     assert.equal(stdout, '');
     assert.match(stderr, /Memory hook unavailable/);
     assert.doesNotMatch(stderr, /test-only/);
+});
+
+test('store config defaults keep default-store behavior', () => {
+    const config = validateConfig({});
+    assert.equal(config.writeStore, 'default');
+    assert.deepEqual(config.readStores, ['default']);
+});
+
+test('readStores defaults to default plus writeStore, invalid values fall back', () => {
+    assert.deepEqual(validateConfig({ writeStore: 'codex' }).readStores, ['default', 'codex']);
+    assert.deepEqual(validateConfig({ writeStore: 'codex', readStores: ['codex', 'codex'] }).readStores, ['codex']);
+    const bad = validateConfig({ writeStore: '', readStores: 'codex' });
+    assert.equal(bad.writeStore, 'default');
+    assert.deepEqual(bad.readStores, ['default']);
+    assert.deepEqual(validateConfig({ writeStore: 'codex', readStores: [] }).readStores, ['default', 'codex']);
+});
+
+test('capture writes to writeStore and retrieval searches every readStore', async t => {
+    const f = await fixture(t);
+    await f.write([message('user', 'Please fix this.'), message('assistant', decision, 'final_answer')]);
+    await runHook(f.event, { ...f.config, writeStore: 'codex' });
+    const writes = f.requests.filter(request => request.url === '/api/memories');
+    assert.ok(writes.length >= 1);
+    assert.ok(writes.every(request => request.body.store === 'codex'));
+
+    f.requests.length = 0;
+    await runHook({ ...f.event, hook_event_name: 'SessionStart' }, { ...f.config, writeStore: 'codex' });
+    const searches = f.requests.filter(request => request.url === '/api/search');
+    assert.deepEqual(searches.map(request => request.body.store), ['default', 'codex']);
 });
