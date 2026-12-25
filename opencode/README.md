@@ -168,6 +168,16 @@ Example:
 
 For a purely local setup, change `endpoint` back to `http://127.0.0.1:8000`.
 
+Store partitions: `memoryService.writeStore` is where auto-capture and
+session summaries are stored (default `"default"`).
+`memoryService.readStores` lists the stores searched for context; when
+omitted it defaults to `["default", writeStore]`. With a store-scoped API
+key, set `writeStore` to a store the key may write (for example
+`"opencode"`) so captures do not land in the shared `default` store.
+Invalid values fall back to the defaults. Known limitation: the optional
+harvest endpoint does not accept a store parameter yet, so harvested
+memories always land in `default`.
+
 Environment-only example:
 
 ```bash

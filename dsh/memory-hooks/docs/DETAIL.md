@@ -36,6 +36,8 @@ Capture is opt-in per turn through the classifier; the plugin never stores tool 
 | `endpoint` | `http://127.0.0.1:8000` | Base URL of the HTTP service. |
 | `apiKey` | empty | Sent as `X-API-Key` when set. |
 | `limit` | `5` | Search results requested and rendered. |
+| `writeStore` | `default` | Store partition captures are written to. With a store-scoped API key, set this to a store the key may write (e.g. `dsh`). |
+| `readStores` | `["default", writeStore]` | Store partitions searched for the project snapshot. Invalid values fall back to the default. |
 | `timeoutMs` | `1500` | Budget for each request. |
 | `maxChars` | `2000` | Upper bound for the snapshot. |
 | `order` | `150` | System-prompt context order. |

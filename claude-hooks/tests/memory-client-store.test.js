@@ -7,7 +7,7 @@
 
 const assert = require('assert');
 const http = require('http');
-const { MemoryClient } = require('../utilities/memory-client');
+const { MemoryClient, normalizeStores } = require('../utilities/memory-client');
 const { MCPClient } = require('../utilities/mcp-client');
 
 function startMockServer(handler) {
@@ -135,12 +135,57 @@ async function testMcpClientMetadataPrecedence() {
     assert.strictEqual(result.content_hash, 'deadbeef', 'hash regex must match "(hash: ...)" format');
 }
 
+async function testStoreConfigDefaults() {
+    assert.deepStrictEqual(normalizeStores({}), { writeStore: 'default', readStores: ['default'] });
+    assert.deepStrictEqual(normalizeStores({ writeStore: 'claude' }),
+        { writeStore: 'claude', readStores: ['default', 'claude'] });
+    assert.deepStrictEqual(normalizeStores({ writeStore: '', readStores: 'claude' }),
+        { writeStore: 'default', readStores: ['default'] });
+}
+
+async function testHttpStoreAndSearchUseConfiguredStores() {
+    const bodies = [];
+    const { server, endpoint } = await startMockServer((req, res) => {
+        let data = '';
+        req.on('data', (chunk) => (data += chunk));
+        req.on('end', () => {
+            bodies.push({ url: req.url, body: JSON.parse(data || '{}') });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            if (req.url === '/api/search') {
+                res.end(JSON.stringify({ results: [
+                    { memory: { content: 'shared fact', content_hash: 'h1' }, similarity_score: 0.9 },
+                ] }));
+            } else {
+                res.end(JSON.stringify({ success: true, content_hash: 'abc123' }));
+            }
+        });
+    });
+    try {
+        const client = new MemoryClient({
+            protocol: 'http', http: { endpoint, apiKey: 'test-key' }, writeStore: 'claude',
+        });
+        client.activeProtocol = 'http';
+        await client.storeMemory('hello', { tags: [] });
+        const memories = await client.queryMemories('fact', 5);
+        const writes = bodies.filter((b) => b.url === '/api/memories');
+        assert.strictEqual(writes[0].body.store, 'claude');
+        const searches = bodies.filter((b) => b.url === '/api/search');
+        assert.deepStrictEqual(searches.map((b) => b.body.store), ['default', 'claude']);
+        // Same hit from both stores is deduplicated.
+        assert.strictEqual(memories.length, 1);
+    } finally {
+        await stopServer(server);
+    }
+}
+
 async function run() {
     const results = [];
     results.push(await runTest('testHttpStoreSuccess', testHttpStoreSuccess));
     results.push(await runTest('testMcpStoreSuccess', testMcpStoreSuccess));
     results.push(await runTest('testStoreNoActiveProtocol', testStoreNoActiveProtocol));
     results.push(await runTest('testMcpClientMetadataPrecedence', testMcpClientMetadataPrecedence));
+    results.push(await runTest('testStoreConfigDefaults', testStoreConfigDefaults));
+    results.push(await runTest('testHttpStoreAndSearchUseConfiguredStores', testHttpStoreAndSearchUseConfiguredStores));
 
     const passed = results.filter(Boolean).length;
     const total = results.length;

@@ -12,6 +12,23 @@ const { applySelfSignedCertsOption } = require('./tls-options');
 // storeMemoryHTTP, and queryMemoriesHTTP duplicate request construction. See Gemini
 // review on PR #735.
 
+const validStore = (value) => typeof value === 'string' && value.trim() !== ''
+    && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value);
+
+/**
+ * Store partitions (#2396): captures go to writeStore, retrieval reads
+ * readStores. Unconfigured readStores defaults to the shared 'default'
+ * store plus writeStore. Invalid values fall back to the defaults.
+ */
+function normalizeStores(config = {}) {
+    const writeStore = validStore(config.writeStore) ? config.writeStore : 'default';
+    const readStores = Array.isArray(config.readStores) && config.readStores.length > 0
+        && config.readStores.every(validStore)
+        ? [...new Set(config.readStores)]
+        : [...new Set(['default', writeStore])];
+    return { writeStore, readStores };
+}
+
 class MemoryClient {
     constructor(config) {
         this.config = config;
@@ -21,6 +38,9 @@ class MemoryClient {
         this.httpConfig = config.http || {};
         this.mcpConfig = config.mcp || {};
         this.allowSelfSignedCerts = config.allowSelfSignedCerts === true;
+        const stores = normalizeStores(config);
+        this.writeStore = stores.writeStore;
+        this.readStores = stores.readStores;
 
         // Connection state
         this.activeProtocol = null;
@@ -36,6 +56,26 @@ class MemoryClient {
      * Gate TLS verification bypass behind explicit opt-in, warning every time.
      * @private
      */
+    /** Run fetchOne(store) for every readStore, merge, dedupe and rank. */
+    async _mergeStores(fetchOne, limit) {
+        const merged = [];
+        const seen = new Set();
+        for (const store of this.readStores) {
+            let items;
+            try { items = await fetchOne(store); } catch { continue; }
+            for (const item of (Array.isArray(items) ? items : [])) {
+                const memory = item?.memory || item;
+                const key = memory?.content_hash ?? memory?.content;
+                if (key !== undefined && seen.has(key)) continue;
+                if (key !== undefined) seen.add(key);
+                merged.push(item);
+            }
+        }
+        merged.sort((a, b) => ((b?.similarity_score ?? b?.memory?.similarity_score ?? 0)
+            - (a?.similarity_score ?? a?.memory?.similarity_score ?? 0)));
+        return limit ? merged.slice(0, limit) : merged;
+    }
+
     _applySelfSignedCertsOption(requestOptions, isHttps) {
         applySelfSignedCertsOption(requestOptions, isHttps, this.allowSelfSignedCerts);
     }
@@ -233,10 +273,9 @@ class MemoryClient {
      */
     async queryMemories(query, limit = 10, options = {}) {
         if (this.activeProtocol === 'mcp' && this.mcpClient) {
-            // MCP doesn't support quality boost yet, fall through to semantic search
-            return this.mcpClient.queryMemories(query, limit);
+            return this._mergeStores(store => this.mcpClient.queryMemories(query, limit, store), limit);
         } else if (this.activeProtocol === 'http') {
-            return this.queryMemoriesHTTP(query, limit, options);
+            return this._mergeStores(store => this.queryMemoriesHTTP(query, limit, { ...options, store }), limit);
         } else {
             throw new Error('No active connection available');
         }
@@ -247,10 +286,9 @@ class MemoryClient {
      */
     async queryMemoriesByTime(timeQuery, limit = 10, semanticQuery = null) {
         if (this.activeProtocol === 'mcp' && this.mcpClient) {
-            // TODO: Update MCP client to support semantic query parameter
-            return this.mcpClient.queryMemoriesByTime(timeQuery, limit);
+            return this._mergeStores(store => this.mcpClient.queryMemoriesByTime(timeQuery, limit, store), limit);
         } else if (this.activeProtocol === 'http') {
-            return this.queryMemoriesByTimeHTTP(timeQuery, limit, semanticQuery);
+            return this._mergeStores(store => this.queryMemoriesByTimeHTTP(timeQuery, limit, semanticQuery, store), limit);
         } else {
             throw new Error('No active connection available');
         }
@@ -288,6 +326,7 @@ class MemoryClient {
                 tags,
                 memory_type: memoryType,
                 metadata,
+                store: this.writeStore,
             });
 
             const options = {
@@ -353,6 +392,7 @@ class MemoryClient {
                 tags,
                 memoryType,
                 metadata,
+                store: this.writeStore,
             });
             return {
                 success: result?.success !== false,
@@ -462,19 +502,22 @@ class MemoryClient {
         if (this.activeProtocol !== 'http') {
             return { success: false, memories: [], error: `tag lookup not supported over ${this.activeProtocol || 'no connection'}` };
         }
-        const result = await this._requestJson('POST', '/api/search/by-tag', {
-            tags,
-            match_all: matchAll,
-            limit,
-        }, timeoutMs);
-        if (!result.ok) {
-            return { success: false, memories: [], error: result.error };
+        let lastError = null;
+        const memories = await this._mergeStores(async (store) => {
+            const result = await this._requestJson('POST', '/api/search/by-tag', {
+                tags,
+                match_all: matchAll,
+                limit,
+                store,
+            }, timeoutMs);
+            if (!result.ok) { lastError = result.error; return []; }
+            const results = Array.isArray(result.body?.results) ? result.body.results : [];
+            return results.map((r) => r && r.memory).filter(Boolean);
+        }, limit);
+        if (!memories.length && lastError) {
+            return { success: false, memories: [], error: lastError };
         }
-        const results = Array.isArray(result.body?.results) ? result.body.results : [];
-        return {
-            success: true,
-            memories: results.map((r) => r && r.memory).filter(Boolean),
-        };
+        return { success: true, memories };
     }
 
     /**
@@ -503,7 +546,7 @@ class MemoryClient {
         if (metadata !== undefined) payload.metadata = metadata;
         const result = await this._requestJson(
             'PUT',
-            `/api/memories/${encodeURIComponent(contentHash)}`,
+            `/api/memories/${encodeURIComponent(contentHash)}?store=${encodeURIComponent(this.writeStore)}`,
             payload,
             timeoutMs,
         );
@@ -530,7 +573,7 @@ class MemoryClient {
         }
         const result = await this._requestJson(
             'DELETE',
-            `/api/memories/${encodeURIComponent(contentHash)}`,
+            `/api/memories/${encodeURIComponent(contentHash)}?store=${encodeURIComponent(this.writeStore)}`,
             undefined,
             timeoutMs,
         );
@@ -652,7 +695,8 @@ class MemoryClient {
     async queryMemoriesHTTP(query, limit = 10, options = {}) {
         const payload = {
             query: query,
-            n_results: limit
+            n_results: limit,
+            store: options.store || this.writeStore
         };
 
         // Add quality boost parameters if enabled
@@ -669,10 +713,11 @@ class MemoryClient {
     /**
      * Query memories by time via HTTP REST API
      */
-    async queryMemoriesByTimeHTTP(timeQuery, limit = 10, semanticQuery = null) {
+    async queryMemoriesByTimeHTTP(timeQuery, limit = 10, semanticQuery = null, store = null) {
         const payload = {
             query: timeQuery,
-            n_results: limit
+            n_results: limit,
+            store: store || this.writeStore
         };
 
         // Add semantic query if provided for relevance filtering
@@ -693,7 +738,7 @@ class MemoryClient {
     async queryMemoriesByTagsAndTime(tags, timeQuery, limit = 10, semanticQuery = false) {
         if (this.activeProtocol === 'mcp' && this.mcpClient) {
             // For MCP, fall back to time-based query (tag filtering not yet supported)
-            return this.mcpClient.queryMemoriesByTime(timeQuery, limit);
+            return this._mergeStores(store => this.mcpClient.queryMemoriesByTime(timeQuery, limit, store), limit);
         } else if (this.activeProtocol === 'http') {
             try {
                 // HTTP API: Query by tag FIRST to get project-specific memories, then filter by time client-side
@@ -708,8 +753,11 @@ class MemoryClient {
                     tagPayload.query = semanticQuery;
                 }
 
-                const tagResults = await this._performApiPost('/api/search/by-tag', tagPayload);
-                const memories = tagResults.results ? tagResults.results.map(r => r.memory) : tagResults;
+                const memories = await this._mergeStores(async (store) => {
+                    const tagResults = await this._performApiPost('/api/search/by-tag', { ...tagPayload, store });
+                    return Array.isArray(tagResults) ? tagResults
+                        : (tagResults.results ? tagResults.results.map(r => r.memory) : []);
+                });
 
                 // Filter by time window client-side
                 const now = new Date();
@@ -810,7 +858,9 @@ async function queryHttpMemories(endpoint, apiKey, query, options = {}) {
         excludeHashes = [],
         allowSelfSignedCerts = false,
         logPrefix = '[Memory Hook]',
-        timeoutMs
+        timeoutMs,
+        writeStore,
+        readStores
     } = options;
 
     try {
@@ -826,6 +876,8 @@ async function queryHttpMemories(endpoint, apiKey, query, options = {}) {
         protocol: 'http',
         http: { endpoint, apiKey, searchTimeoutMs: timeoutMs },
         allowSelfSignedCerts: allowSelfSignedCerts === true,
+        writeStore,
+        readStores,
     });
     client.activeProtocol = 'http';
 
@@ -845,4 +897,4 @@ async function queryHttpMemories(endpoint, apiKey, query, options = {}) {
     }
 }
 
-module.exports = { MemoryClient, queryHttpMemories, resolveHttpConfig };
+module.exports = { MemoryClient, queryHttpMemories, resolveHttpConfig, normalizeStores };
