@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { apply, findProjectRoot, formatProjectContext } from '../memory-hooks/index.js'
+import { apply, findProjectRoot, formatProjectContext, normalizeStores } from '../memory-hooks/index.js'
 
 function harness(rawConfig = {}, options = {}) {
   const handlers = new Map()
@@ -297,4 +297,36 @@ test('the size cap keeps the wrapper closed and skips empty content', () => {
 
 test('a cap too small for the envelope yields nothing', () => {
   assert.equal(formatProjectContext('demo', [memory('anything')], 60), '')
+})
+
+test('store config defaults keep default-store behavior', () => {
+  assert.deepEqual(normalizeStores({}), { writeStore: 'default', readStores: ['default'] })
+  assert.deepEqual(normalizeStores({ writeStore: 'dsh' }),
+    { writeStore: 'dsh', readStores: ['default', 'dsh'] })
+  assert.deepEqual(normalizeStores({ writeStore: '', readStores: 'dsh' }),
+    { writeStore: 'default', readStores: ['default'] })
+  assert.deepEqual(normalizeStores({ writeStore: 'dsh', readStores: [] }),
+    { writeStore: 'dsh', readStores: ['default', 'dsh'] })
+})
+
+test('capture writes to writeStore and snapshot searches every readStore', async () => {
+  const calls = []
+  await withFetch(async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) })
+    return { ok: true, json: async () => ({ results: [{ memory: memory('Use SQLite for storage.') }] }) }
+  }, async () => {
+    const { handlers } = harness({ writeStore: 'dsh' })
+    const session = { id: 'sess-store', header: {} }
+    emitTurn(handlers, session, {
+      user: '#remember we decided this',
+      assistant: 'We decided to use SQLite for local storage because it keeps deployment simple.',
+    })
+    await handlers.get('agent/turn-stopping')({ agent: agentFor(session), turn: 1 })
+    await handlers.get('agent/created')({ agent: agentFor(session), source: 'startup' })
+  })
+  const writes = calls.filter((call) => call.url.endsWith('/api/memories'))
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].body.store, 'dsh')
+  const searches = calls.filter((call) => call.url.endsWith('/api/search'))
+  assert.deepEqual(searches.map((call) => call.body.store), ['default', 'dsh'])
 })
