@@ -303,6 +303,62 @@ deployments people run in production: **[mcpmemory.services](https://mcpmemory.s
 
 ---
 
+## Fork changes
+
+This fork carries a few changes that upstream does not have yet. They live on
+the `dev` branch, which is the integration branch for this fork; `main`
+tracks upstream. Everything below is unconfigured-by-default: with no new
+settings, behavior matches upstream.
+
+**Multiple API keys with per-key store scopes**
+([upstream #2390](https://github.com/doobidoo/mcp-memory-service/issues/2390)).
+Several local agents can share one service while keeping some memories
+private, without an OAuth flow. `MCP_API_KEYS` defines extra keys, each
+bound to a name and a list of scopes such as `read:default,write:codex`;
+the existing store-scope enforcement does the rest, and `MCP_API_KEY`
+keeps full access. See the
+[configuration guide](docs/mastery/configuration-guide.md#multiple-api-keys-mcp_api_keys)
+for the format.
+
+**Chinese auto-capture**
+([upstream #2391](https://github.com/doobidoo/mcp-memory-service/issues/2391)).
+The capture hooks only knew English and German keywords, so Chinese
+sessions were never captured. Each pattern lexicon now has a Chinese
+branch, and CJK characters count double toward the capture length floor,
+so a short Chinese decision or fix report clears it.
+
+**Hooks read and write a configured store**
+([upstream #2396](https://github.com/doobidoo/mcp-memory-service/issues/2396)).
+The Claude Code, Codex, DSH and OpenCode integrations accept `writeStore`
+and `readStores` config. Auto-capture and session summaries go to
+`writeStore`; context retrieval searches every store in `readStores`,
+which defaults to the shared `default` store plus `writeStore`. Paired
+with a store-scoped API key, an agent's captures stay in its own partition
+instead of the shared pool.
+
+**Moving a store, and checking the two copies agree**
+([fork #5](https://github.com/wtfdelphia/mcp-memory-service/issues/5)).
+A memory's store is recorded twice: in `memories` and as the partition key
+of the `memory_embeddings` vector table, which is what semantic search
+filters on. Updating only the first copy leaves moved memories searchable
+from the old store. Two CLI commands handle this properly:
+
+```bash
+memory move-store default muse --dry-run   # report counts, change nothing
+memory move-store default muse             # move, vectors included
+memory store-check                         # report drift; exit 1 if any
+memory store-check --repair                # repair drift, then re-check
+```
+
+`move-store` updates both copies in one transaction (vectors are deleted
+and re-inserted, since a vec0 partition key cannot be updated in place).
+`store-check` compares the two copies: mismatched rows are repaired from
+`memories`, orphaned vectors are deleted, and memories without a vector
+are reported but left alone. Both commands accept `--db-path` to point at
+a specific database file.
+
+---
+
 ## 🛠️ Configuration Highlights
 
 ```bash

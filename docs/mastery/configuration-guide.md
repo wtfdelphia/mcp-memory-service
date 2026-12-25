@@ -146,6 +146,31 @@ degrading into a silent fallback.
 - `MCP_SSE_HEARTBEAT`: SSE heartbeat interval seconds (default 30).
 - `MCP_API_KEY`: Optional API key for HTTP.
 
+### Multiple API keys (`MCP_API_KEYS`)
+
+`MCP_API_KEY` is a single key with full access. When several agents share
+one service and some memories should stay private, `MCP_API_KEYS` defines
+additional keys, each limited to listed scopes:
+
+```bash
+MCP_API_KEYS=codex:replace-with-a-long-random-key:read:default,write:default,read:codex,write:codex;dsh:replace-with-another-key:read:default,write:default,read:dsh,write:dsh
+```
+
+Format: `name:key:scope1,scope2;name2:key2:...`
+
+- `name` becomes the key's client id. Names and keys must be unique.
+- Scopes are `read`, `write` or `admin`, optionally narrowed to one store
+  as `read:<store>` / `write:<store>`. A bare `read` or `write` covers
+  every store; cross-store reads (`store=all`) need the bare scope.
+- Keys cannot contain `:` or `;`, since those separate the fields.
+- A malformed entry (bad scope, empty or placeholder key, duplicate name
+  or key) is skipped with a warning and grants nothing; the rest still load.
+- Clients send the key the same way as `MCP_API_KEY`: `X-API-Key` header,
+  or `Authorization: Bearer <key>`.
+- `MCP_API_KEY` is unchanged and keeps full access, so it can stay with
+  the operator while agents each get a scoped key. A deployment may also
+  run with only `MCP_API_KEYS` and no master key.
+
 > **Binding to `0.0.0.0` exposes the API to your network.** The default is localhost
 > only. Do this in trusted environments only, with authentication and firewall rules in
 > place. On untrusted networks, terminate TLS in front of the service (reverse proxy with

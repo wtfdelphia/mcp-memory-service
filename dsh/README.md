@@ -130,6 +130,13 @@ classified with the same patterns as the Claude Code and Codex adapters
 classifier's `memory_type`. `#skip` forces a skip and `#remember` forces a
 capture. Subagent turns (`header.parentSession`) are not captured by default.
 
+Store partitions: `writeStore` is where turn captures are stored (default
+`"default"`). `readStores` lists the stores searched for project context;
+when omitted it defaults to `["default", writeStore]`. With a store-scoped
+API key, set `writeStore` to a store the key may write (for example
+`"dsh"`) so captures do not land in the shared `default` store. Invalid
+values fall back to the defaults.
+
 ### Install
 
 Install the directory as a local bundle: **Plugins -> Add plugin**, pick
