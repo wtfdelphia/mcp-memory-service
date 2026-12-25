@@ -70,6 +70,8 @@ const DEFAULT_CONFIG = {
     searchTags: [],
     includeProjectTag: false,
     allowSelfSignedCerts: false,
+    writeStore: "default",
+    readStores: null,
     projectQueries: [
       "{project} architecture decisions",
       "{project} recent work",
@@ -206,6 +208,21 @@ function environmentOverrides() {
   return overrides
 }
 
+const validStore = (value) => typeof value === "string" && value.trim() !== ""
+  && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value)
+
+// Store partitions (#2396): captures go to writeStore, retrieval reads
+// readStores. Unconfigured readStores defaults to the shared 'default'
+// store plus writeStore. Invalid values fall back to the defaults.
+function normalizeStores(memoryService = {}) {
+  const writeStore = validStore(memoryService.writeStore) ? memoryService.writeStore : "default"
+  const readStores = Array.isArray(memoryService.readStores) && memoryService.readStores.length > 0
+    && memoryService.readStores.every(validStore)
+    ? [...new Set(memoryService.readStores)]
+    : [...new Set(["default", writeStore])]
+  return { writeStore, readStores }
+}
+
 function mergeConfig(base, overrides = {}) {
   return {
     ...base,
@@ -213,6 +230,7 @@ function mergeConfig(base, overrides = {}) {
     memoryService: {
       ...base.memoryService,
       ...(overrides.memoryService || {}),
+      ...normalizeStores({ ...base.memoryService, ...(overrides.memoryService || {}) }),
       autoStart: {
         ...base.memoryService.autoStart,
         ...(overrides.memoryService?.autoStart || {}),
@@ -596,6 +614,7 @@ async function storeMemoryHttp(config, content, tags, memoryType, metadata = {})
       ...metadata,
       captured_at: new Date().toISOString(),
     },
+    store: normalizeStores(config.memoryService).writeStore,
   }
   return requestJson(config, "/api/memories", {
     method: "POST",
@@ -623,21 +642,36 @@ async function searchMemories(config, query, tags, limit) {
     n_results: hasTagFilter ? Math.max(limit * 4, 20) : limit,
   }
 
-  const result = await requestJson(config, "/api/search", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  })
-
-  const memories = Array.isArray(result)
-    ? result
-    : Array.isArray(result?.memories)
-      ? result.memories
-      : Array.isArray(result?.results)
-        ? result.results
-        : []
+  const memories = []
+  const seen = new Set()
+  for (const store of normalizeStores(config.memoryService).readStores) {
+    let result
+    try {
+      result = await requestJson(config, "/api/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ...payload, store }),
+      })
+    } catch {
+      continue // A store the key cannot read must not hide the others.
+    }
+    const rows = Array.isArray(result)
+      ? result
+      : Array.isArray(result?.memories)
+        ? result.memories
+        : Array.isArray(result?.results)
+          ? result.results
+          : []
+    for (const row of rows) {
+      const memory = row?.memory || row
+      const key = memory?.content_hash ?? memory?.content
+      if (key !== undefined && seen.has(key)) continue
+      if (key !== undefined) seen.add(key)
+      memories.push(row)
+    }
+  }
 
   let normalized = memories.map(normalizeMemory).filter(Boolean)
 
@@ -818,23 +852,39 @@ async function searchInboxMemories(config, since, now, request = requestJson, is
         : DEFAULT_CONFIG.inbox.maxItems,
     ),
   )
-  const result = await request(config, "/api/search/by-tag", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      tags: config.inbox.tags,
-      match_all: false,
-      time_filter: `last ${inboxLookbackDays(since, now)} days`,
-    }),
-  })
-
-  const rows = Array.isArray(result)
-    ? result
-    : Array.isArray(result?.results)
-      ? result.results
-      : Array.isArray(result?.memories)
-        ? result.memories
-        : []
+  const rows = []
+  const seenRows = new Set()
+  for (const store of normalizeStores(config.memoryService).readStores) {
+    let result
+    try {
+      result = await request(config, "/api/search/by-tag", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tags: config.inbox.tags,
+          match_all: false,
+          time_filter: `last ${inboxLookbackDays(since, now)} days`,
+          store,
+        }),
+      })
+    } catch {
+      continue
+    }
+    const storeRows = Array.isArray(result)
+      ? result
+      : Array.isArray(result?.results)
+        ? result.results
+        : Array.isArray(result?.memories)
+          ? result.memories
+          : []
+    for (const row of storeRows) {
+      const memory = row?.memory || row
+      const key = memory?.content_hash ?? memory?.content
+      if (key !== undefined && seenRows.has(key)) continue
+      if (key !== undefined) seenRows.add(key)
+      rows.push(row)
+    }
+  }
   const ownAgentTag = config.inbox.agentId
     ? `agent:${config.inbox.agentId}`.toLowerCase()
     : null
@@ -1422,7 +1472,7 @@ const createPlugin = async ({ directory, client }) => {
             // Overwrite the previous summary of the same active session to avoid DB pollution
             if (state.lastSummaryHash) {
               try {
-                await requestJson(config, `/api/memories/${state.lastSummaryHash}`, { method: "DELETE" })
+                await requestJson(config, `/api/memories/${state.lastSummaryHash}?store=${encodeURIComponent(normalizeStores(config.memoryService).writeStore)}`, { method: "DELETE" })
                 state.lastSummaryHash = null
               } catch (_) {}
             }
@@ -1904,7 +1954,10 @@ export const _internal = {
   inboxOverlapMs,
   inboxStateKey,
   loadConfig,
+  normalizeStores,
   searchInboxMemories,
+  searchMemories,
+  storeMemoryHttp,
   writeInboxMarker,
   sessionIdentity,
   translateEvent,
