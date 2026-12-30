@@ -776,8 +776,6 @@ def main():
         sys.exit(1)
 
 
-if __name__ == '__main__':
-    main()
 
 
         click.echo(f"\n✅ {prefix}Schema is up-to-date")
@@ -1073,6 +1071,10 @@ def main():
     except Exception as e:
         click.echo(f"❌ Unexpected error: {str(e)}", err=True)
         sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
 
 
 if __name__ == '__main__':
