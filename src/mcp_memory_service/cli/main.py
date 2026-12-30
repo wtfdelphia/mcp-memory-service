@@ -778,3 +778,302 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+        click.echo(f"\n✅ {prefix}Schema is up-to-date")
+        sys.exit(0)
+
+
+# ─── Store administration commands ────────────────────────────────────────────
+
+@cli.command("move-store")
+@click.argument("from_store")
+@click.argument("to_store")
+@click.option('--db-path', default=None, help='Path to SQLite database (auto-detected if omitted)')
+@click.option('--dry-run', is_flag=True, help='Show what would move without executing')
+def move_store_cmd(from_store, to_store, db_path, dry_run):
+    """Move all memories from one store to another.
+
+    Updates memories.store and the memory_embeddings vec0 partition key
+    in one transaction, so semantic search follows the move. Stop the
+    server (or accept a brief write lock) while this runs.
+    """
+    from ..storage.store_admin import move_store, open_store_db
+
+    db_path = _ontology_db_path(db_path)
+    if not os.path.exists(db_path):
+        click.echo(f"❌ Database not found: {db_path}", err=True)
+        sys.exit(1)
+
+    try:
+        conn = open_store_db(db_path)
+        try:
+            result = move_store(conn, from_store, to_store, dry_run=dry_run)
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 - report and exit
+        click.echo(f"❌ {e}", err=True)
+        sys.exit(1)
+
+    prefix = "[DRY RUN] " if dry_run else ""
+    click.echo(f"🔀 {prefix}Move store '{from_store}' → '{to_store}': {db_path}\n")
+    for table, count in result['moved'].items():
+        click.echo(f"   {table}: {count}")
+    click.echo(f"\n✅ {prefix}Done")
+
+
+@cli.command("store-check")
+@click.option('--db-path', default=None, help='Path to SQLite database (auto-detected if omitted)')
+@click.option('--repair', is_flag=True,
+              help='Fix drift (memories.store wins; orphaned embeddings are deleted)')
+def store_check_cmd(db_path, repair):
+    """Check memories.store against the vec0 partition key for drift."""
+    from ..storage.store_admin import (
+        check_store_consistency,
+        open_store_db,
+        repair_store_consistency,
+    )
+
+    db_path = _ontology_db_path(db_path)
+    if not os.path.exists(db_path):
+        click.echo(f"❌ Database not found: {db_path}", err=True)
+        sys.exit(1)
+
+    try:
+        conn = open_store_db(db_path)
+        try:
+            report = check_store_consistency(conn)
+            click.echo(f"📋 Store consistency: {db_path}\n")
+            if not report['vec_store_partition']:
+                click.echo("   No vec0 store partition key (pre-multi-store schema); nothing to check.")
+                return
+            click.echo(f"   Mismatched embeddings: {len(report['mismatched'])}")
+            click.echo(f"   Orphaned embeddings:   {len(report['orphaned'])}")
+            click.echo(f"   Missing embeddings:    {report['missing_embeddings']} (may be pending)")
+            if report['consistent']:
+                click.echo("\n✅ Stores are consistent")
+                return
+            if not repair:
+                click.echo("\n⚠️  Drift found (run with --repair to fix)")
+                sys.exit(1)
+            fixed = repair_store_consistency(conn)
+            click.echo(
+                f"\n🔧 Repaired {fixed['repaired_mismatched']} mismatched, "
+                f"deleted {fixed['deleted_orphaned']} orphaned"
+            )
+            after = check_store_consistency(conn)
+            if after['consistent']:
+                click.echo("✅ Stores are consistent")
+            else:
+                click.echo("⚠️  Drift remains after repair", err=True)
+                sys.exit(1)
+        finally:
+            conn.close()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - report and exit
+        click.echo(f"❌ {e}", err=True)
+        sys.exit(1)
+
+
+# ─── Lifecycle management commands (fast — no ML imports) ─────────────────────
+
+@cli.command()
+@click.option("--host", "http_host", default=None,
+              help="HTTP server host (default: 127.0.0.1)")
+@click.option("--port", "http_port", default=None, type=int,
+              help="HTTP server port (default: 8000 or MCP_HTTP_PORT)")
+@click.option("--detach/--foreground", "detach", default=True,
+              help="Run server in background (default) or foreground")
+@click.option("--storage-backend", "-s", default=None,
+              type=click.Choice(["sqlite_vec", "sqlite-vec", "cloudflare", "hybrid"]),
+              help="Storage backend to use")
+@click.option("--debug", is_flag=True, help="Enable debug logging")
+def launch(http_host, http_port, detach, storage_backend, debug):
+    """Start the HTTP memory server in background (with PID tracking).
+
+    SECURITY WARNING: Binding to non-loopback hosts (e.g., 0.0.0.0) exposes
+    the API to your network. Use authentication and/or firewall rules in
+    production. Intended for development or trusted networks only.
+
+    Manages the server lifecycle: PID file, log redirection, health-check
+    polling, and automatic port conflict resolution.
+
+    Use --foreground to run attached (same as 'memory server --http').
+    """
+    from .lifecycle import launch as _launch
+    args = []
+    if http_host is not None:
+        args.extend(["--host", str(http_host)])
+    if http_port is not None:
+        args.extend(["--port", str(http_port)])
+    args.append("--detach" if detach else "--foreground")
+    if storage_backend is not None:
+        args.extend(["--storage-backend", str(storage_backend)])
+    if debug:
+        args.append("--debug")
+    _launch.main(args=args, prog_name="memory launch", standalone_mode=False)
+
+
+@cli.command()
+@click.option("--host", "http_host", default=None, help="Host to check")
+@click.option("--port", "http_port", default=None, type=int, help="Port to check")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Terminate a port owner even when it is not MCP Memory Service",
+)
+def stop(http_host, http_port, force):
+    """Stop a background memory server."""
+    from .lifecycle import stop as _stop
+    args = []
+    if http_host is not None:
+        args.extend(["--host", str(http_host)])
+    if http_port is not None:
+        args.extend(["--port", str(http_port)])
+    if force:
+        args.append("--force")
+    _stop.main(args=args, prog_name="memory stop", standalone_mode=False)
+
+
+@cli.command()
+@click.option("--host", "http_host", default=None, help="Host to check")
+@click.option("--port", "http_port", default=None, type=int, help="Port to check")
+@click.option("--storage-backend", "-s", default=None,
+              type=click.Choice(["sqlite_vec", "sqlite-vec", "cloudflare", "hybrid"]),
+              help="Storage backend to use (reads from running server if omitted)")
+@click.option("--debug", is_flag=True, help="Enable debug logging")
+@click.pass_context
+def restart(ctx, http_host, http_port, storage_backend, debug):
+    """Restart the memory server (stop + launch).
+    
+    Preserves --storage-backend and --debug flags. If --storage-backend is
+    not provided, attempts to read the current backend from the running
+    server's health endpoint before restarting.
+    """
+    from .lifecycle import restart as _restart
+    args = []
+    if http_host is not None:
+        args.extend(["--host", str(http_host)])
+    if http_port is not None:
+        args.extend(["--port", str(http_port)])
+    if storage_backend is not None:
+        args.extend(["--storage-backend", str(storage_backend)])
+    if debug:
+        args.append("--debug")
+    _restart.main(args=args, prog_name="memory restart", standalone_mode=False)
+
+
+@cli.command()
+@click.option("--host", "http_host", default=None, help="Host to check")
+@click.option("--port", "http_port", default=None, type=int, help="Port to check")
+def info(http_host, http_port):
+    """Show server status (running/stopped, PID, backend info).
+
+    Queries the HTTP health endpoint to show whether the server is active,
+    what port it's on, which storage backend is in use, and log file location.
+    """
+    from .lifecycle import status as _status
+    args = []
+    if http_host is not None:
+        args.extend(["--host", str(http_host)])
+    if http_port is not None:
+        args.extend(["--port", str(http_port)])
+    _status.main(args=args, prog_name="memory info", standalone_mode=False)
+
+
+@cli.command("health")
+@click.option("--host", "http_host", default=None, help="Host to check")
+@click.option("--port", "http_port", default=None, type=int, help="Port to check")
+def health_cmd(http_host, http_port):
+    """Detailed health check via HTTP API."""
+    from .lifecycle import health_cmd as _health
+    args = []
+    if http_host is not None:
+        args.extend(["--host", str(http_host)])
+    if http_port is not None:
+        args.extend(["--port", str(http_port)])
+    _health.main(args=args, prog_name="memory health", standalone_mode=False)
+
+
+@cli.command()
+@click.option("--lines", "-n", default=30, type=int, help="Number of lines to show")
+def logs(lines):
+    """Show recent server log entries."""
+    from .lifecycle import logs as _logs
+    args = ["--lines", str(lines)]
+    _logs.main(args=args, prog_name="memory logs", standalone_mode=False)
+
+
+def _tolerate_unencodable_output() -> None:
+    """Escape what stdout and stderr cannot encode instead of raising (#2214).
+
+    On Windows a pipe or a redirected file gets the ANSI code page (cp1252),
+    which has none of the symbols the commands print, so the first one raised
+    UnicodeEncodeError. The stream keeps its encoding, because whoever reads it
+    decodes with that one: only the characters it lacks become escapes such as
+    ``\\u2705``. A UTF stream is left alone, and so is a replaced one that has no
+    reconfigure (click's test runner, captured output).
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            encoding = codecs.lookup(stream.encoding).name
+        except (LookupError, TypeError):
+            encoding = ""
+        if not encoding.startswith("utf"):
+            stream.reconfigure(errors="backslashreplace")
+
+
+# ─── Compatibility entry points ───────────────────────────────────────────────
+
+def memory_server_main():
+    """Compatibility entry point for memory-server command."""
+    _tolerate_unencodable_output()
+    import argparse  # inline import: keep optional dependencies lazy
+    import warnings  # inline import: keep optional dependencies lazy
+
+    warnings.warn(
+        "The 'memory-server' command is deprecated. Please use 'memory server' instead. "
+        "This compatibility wrapper will be removed in a future version.",
+        DeprecationWarning,
+        stacklevel=2
+    )
+
+    parser = argparse.ArgumentParser(
+        description="MCP Memory Service - A semantic memory service using the Model Context Protocol"
+    )
+    parser.add_argument("--version", action="version",
+                       version=f"MCP Memory Service {_get_version()}",
+                       help="Show version information")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args()
+
+    click_args = ['server']
+    if args.debug:
+        click_args.append('--debug')
+
+    try:
+        original_argv = sys.argv
+        sys.argv = ['memory'] + click_args
+        cli()
+    finally:
+        sys.argv = original_argv
+
+
+def main():
+    """Main entry point for the CLI."""
+    _tolerate_unencodable_output()
+    try:
+        cli()
+    except KeyboardInterrupt:
+        click.echo("\n⚠️  Operation cancelled by user")
+        sys.exit(130)
+    except Exception as e:
+        click.echo(f"❌ Unexpected error: {str(e)}", err=True)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
